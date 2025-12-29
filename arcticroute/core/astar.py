@@ -7,6 +7,8 @@ A* 路由算法模块。
 from __future__ import annotations
 
 import heapq
+import hashlib
+import json
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
@@ -160,6 +162,48 @@ def grid_astar_with_info(
 
     # 不可达
     return AStarResult([], False, "no_path", expanded, g_cost_total=None)
+
+
+def _stable_json_dumps(obj) -> str:
+    """稳定序列化：用于指纹/缓存 key。
+
+    - sort_keys=True 确保键顺序稳定
+    - separators 压缩输出，避免空白差异
+    - default=str 兜底 numpy / Path 等不可 JSON 的对象
+    """
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _compute_cost_build_fingerprint(cost_build_params: dict | None, grid: Grid2D, scenario_key: str | None) -> str:
+    """基于 cost_build_params + grid_meta + scenario_key 生成稳定 sha256 指纹。
+
+    约束：必须返回非空字符串（即使输入缺失也要给出稳定结果）。
+    """
+    cbp = dict(cost_build_params or {})
+
+    # 防止“把指纹本身再参与指纹计算”导致自引用/不稳定
+    cbp.pop("cost_build_fingerprint", None)
+
+    # grid_meta：只取稳定且必要的信息（形状 + grid_signature + 可选 name）
+    try:
+        grid_sig = compute_grid_signature(grid)
+    except Exception:
+        grid_sig = None
+
+    grid_meta = {
+        "shape": list(grid.shape()),
+        "grid_signature": grid_sig,
+        "name": cbp.get("grid_name"),
+    }
+
+    payload = {
+        "scenario_key": scenario_key or cbp.get("scenario") or "",
+        "grid_meta": grid_meta,
+        "cost_build_params": cbp,
+    }
+
+    raw = _stable_json_dumps(payload).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _heuristic(current: tuple[int, int], goal: tuple[int, int]) -> float:
@@ -345,7 +389,7 @@ def plan_route_latlon_with_info(
         },
         # 由上层调用方传入（否则无法严格复现 cost_field）
         "scenario": (cost_build_params or {}).get("scenario"),
-        "cost_build_fingerprint": (cost_build_params or {}).get("cost_build_fingerprint"),
+        "cost_build_fingerprint": _compute_cost_build_fingerprint(cost_build_params, grid, (cost_build_params or {}).get("scenario")),
         "grid_meta": {
             "shape": list(grid.shape()),
             "grid_signature": grid_sig,
