@@ -12,7 +12,7 @@ from typing import Iterable, Optional
 
 import numpy as np
 
-from .cost import CostField
+from .cost import CostField, compute_grid_signature
 from .grid import Grid2D
 
 
@@ -22,6 +22,7 @@ class AStarResult:
     reachable: bool
     reason: Optional[str]
     expanded: int
+    g_cost_total: float | None = None  # 最终累计代价（与 cost_field 口径一致）
 
 
 def grid_astar(
@@ -61,14 +62,14 @@ def grid_astar_with_info(
     gi, gj = goal_ij
 
     if not (0 <= si < ny and 0 <= sj < nx):
-        return AStarResult([], False, "start_blocked", 0)
+        return AStarResult([], False, "start_blocked", 0, g_cost_total=None)
     if not (0 <= gi < ny and 0 <= gj < nx):
-        return AStarResult([], False, "goal_blocked", 0)
+        return AStarResult([], False, "goal_blocked", 0, g_cost_total=None)
 
     if land_mask[si, sj] or np.isinf(cost[si, sj]):
-        return AStarResult([], False, "start_blocked", 0)
+        return AStarResult([], False, "start_blocked", 0, g_cost_total=None)
     if land_mask[gi, gj] or np.isinf(cost[gi, gj]):
-        return AStarResult([], False, "goal_blocked", 0)
+        return AStarResult([], False, "goal_blocked", 0, g_cost_total=None)
 
     # 定义邻接关系
     if neighbor8:
@@ -114,7 +115,7 @@ def grid_astar_with_info(
             continue
 
         if max_expansions is not None and expanded >= max_expansions:
-            return AStarResult([], False, "max_expansions_reached", expanded)
+            return AStarResult([], False, "max_expansions_reached", expanded, g_cost_total=None)
 
         if current == goal_ij:
             # 重建路径
@@ -125,7 +126,8 @@ def grid_astar_with_info(
                 node = came_from[node]
             path.append(start_ij)
             path.reverse()
-            return AStarResult(path, True, None, expanded)
+            g_total = g_score.get(goal_ij)
+            return AStarResult(path, True, None, expanded, g_cost_total=g_total)
 
         closed_set.add(current)
         ci, cj = current
@@ -157,7 +159,7 @@ def grid_astar_with_info(
                 heapq.heappush(open_set, (f, (ni, nj)))
 
     # 不可达
-    return AStarResult([], False, "no_path", expanded)
+    return AStarResult([], False, "no_path", expanded, g_cost_total=None)
 
 
 def _heuristic(current: tuple[int, int], goal: tuple[int, int]) -> float:
@@ -233,6 +235,7 @@ class PlanRouteResult:
     goal_ij: Optional[tuple[int, int]]
     snapped_start: Optional[tuple[float, float]]
     snapped_goal: Optional[tuple[float, float]]
+    cost_build_params: dict | None = None  # for replay logging
 
 
 def plan_route_latlon(
@@ -244,6 +247,7 @@ def plan_route_latlon(
     neighbor8: bool = True,
     return_info: bool = False,
     max_expansions: int | None = None,
+    cost_build_params: dict | None = None,
 ) -> list[tuple[float, float]] | PlanRouteResult:
     """
     兼容旧接口：默认返回路径列表；若 return_info=True 则返回 PlanRouteResult。
@@ -256,6 +260,7 @@ def plan_route_latlon(
         end_lon,
         neighbor8=neighbor8,
         max_expansions=max_expansions,
+        cost_build_params=cost_build_params,
     )
     return res if return_info else res.path_latlon
 
@@ -268,40 +273,148 @@ def plan_route_latlon_with_info(
     end_lon: float,
     neighbor8: bool = True,
     max_expansions: int | None = None,
+    cost_build_params: dict | None = None,
 ) -> PlanRouteResult:
     """
     在给定 CostField 上，以经纬度为输入规划一条路径，并返回诊断信息。
     """
+    import json, time
+    from pathlib import Path
+
+    from .snap import latlon_to_seed_ij, snap_to_valid_cell
+
     grid = cost_field.grid
-    land_mask = cost_field.land_mask
 
-    # 1) 映射起点到最近的海洋格点
-    start_ij = _nearest_ocean_cell(grid, land_mask, start_lat, start_lon)
+    # 1) lat/lon -> seed_ij（能力探测 + fallback）
+    si, sj, start_seed_diag = latlon_to_seed_ij(grid, start_lat, start_lon)
+    gi, gj, goal_seed_diag = latlon_to_seed_ij(grid, end_lat, end_lon)
+
+    # 2) seed_ij -> snapped valid cell
+    start_ij, start_snap_diag = snap_to_valid_cell(cost_field, (si, sj))
     if start_ij is None:
-        return PlanRouteResult([], False, "no_ocean_start", 0, None, None, None, None)
+        # 落盘 debug json
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        outdir = Path("logs") / "system_health_check"
+        outdir.mkdir(parents=True, exist_ok=True)
+        (outdir / f"snap_debug_{ts}.json").write_text(
+            json.dumps({"start_seed": start_seed_diag, "start_snap": start_snap_diag}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return PlanRouteResult([], False, "no_valid_start_cell_found", 0, None, None, None, None, cost_build_params=cost_build_params)
 
-    # 2) 映射终点到最近的海洋格点
-    goal_ij = _nearest_ocean_cell(grid, land_mask, end_lat, end_lon)
+    goal_ij, goal_snap_diag = snap_to_valid_cell(cost_field, (gi, gj))
     if goal_ij is None:
-        return PlanRouteResult([], False, "no_ocean_goal", 0, start_ij, None, None, None)
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        outdir = Path("logs") / "system_health_check"
+        outdir.mkdir(parents=True, exist_ok=True)
+        (outdir / f"snap_debug_{ts}.json").write_text(
+            json.dumps({"goal_seed": goal_seed_diag, "goal_snap": goal_snap_diag}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return PlanRouteResult([], False, "no_valid_goal_cell_found", 0, start_ij, None, None, None, cost_build_params=cost_build_params)
 
-    # 3) 调用 A* 算法
+    # 3) 记录诊断信息
+    diag = {
+        "start_seed": start_seed_diag,
+        "start_snap": start_snap_diag,
+        "goal_seed": goal_seed_diag,
+        "goal_snap": goal_snap_diag,
+    }
+
+    # 4) 调用 A* 算法
     res = grid_astar_with_info(cost_field, start_ij, goal_ij, neighbor8=neighbor8, max_expansions=max_expansions)
+    
+    # 5) 记录运行快照（无论成功/失败）
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    outdir = Path("logs") / "routes"
+    outdir.mkdir(parents=True, exist_ok=True)
+    # grid meta (用于严格复现定位同一张网格)
+    try:
+        grid_sig = compute_grid_signature(grid)
+    except Exception:
+        grid_sig = None
+
+    case_data = {
+        "timestamp": ts,
+        # === 严格复现所需字段（最小闭环） ===
+        "planner_entry": "plan_route_latlon_with_info",
+        "planner_params": {
+            "neighbor8": neighbor8,
+            "max_expansions": max_expansions,
+            "tie_break": None,
+        },
+        # 由上层调用方传入（否则无法严格复现 cost_field）
+        "scenario": (cost_build_params or {}).get("scenario"),
+        "cost_build_fingerprint": (cost_build_params or {}).get("cost_build_fingerprint"),
+        "grid_meta": {
+            "shape": list(grid.shape()),
+            "grid_signature": grid_sig,
+            "name": (cost_build_params or {}).get("grid_name"),
+        },
+        "snapped_start_ij": list(start_ij) if start_ij is not None else None,
+        "snapped_goal_ij": list(goal_ij) if goal_ij is not None else None,
+
+        # === 原始输入 ===
+        "input": {
+            "start_latlon": [start_lat, start_lon],
+            "goal_latlon": [end_lat, end_lon],
+            "neighbor8": neighbor8,
+            "max_expansions": max_expansions,
+        },
+        "snap": {
+            "start_ij": start_ij,
+            "goal_ij": goal_ij,
+            "start_snap_reason": start_snap_diag["snap_reason"],
+            "goal_snap_reason": goal_snap_diag["snap_reason"],
+            "start_snap_dist_px": start_snap_diag["snap_dist_px"],
+            "goal_snap_dist_px": goal_snap_diag["snap_dist_px"],
+        },
+        "cost_field": {
+            "shape": list(cost_field.cost.shape),
+            "finite_frac": float(np.isfinite(cost_field.cost).mean()),
+            "min_cost": float(np.nanmin(cost_field.cost)),
+            "max_cost": float(np.nanmax(cost_field.cost)),
+        },
+        "astar_result": {
+            "reachable": res.reachable,
+            "reason": res.reason,
+            "expanded": res.expanded,
+            "path_ij": res.path_ij if hasattr(res, 'path_ij') else None,
+            "path_length": len(res.path_ij) if hasattr(res, 'path_ij') else 0,
+            "g_cost_total": res.g_cost_total,
+        },
+        "diagnostics": diag,
+    }
+    (outdir / f"run_case_{ts}.json").write_text(
+        json.dumps(case_data, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+
     if not res.reachable or not res.path_ij:
         # 生成吸附后的经纬度信息（起终点）
-        s_latlon = (grid.lat2d[start_ij], grid.lon2d[start_ij]) if start_ij is not None else None
-        g_latlon = (grid.lat2d[goal_ij], grid.lon2d[goal_ij]) if goal_ij is not None else None
-        return PlanRouteResult([], False, res.reason, res.expanded, start_ij, goal_ij, s_latlon, g_latlon)
+        s_latlon = (grid.lat2d[start_ij[0], start_ij[1]], grid.lon2d[start_ij[0], start_ij[1]]) if start_ij is not None else None
+        g_latlon = (grid.lat2d[goal_ij[0], goal_ij[1]], grid.lon2d[goal_ij[0], goal_ij[1]]) if goal_ij is not None else None
+        return PlanRouteResult([], False, res.reason, res.expanded, start_ij, goal_ij, s_latlon, g_latlon, cost_build_params=cost_build_params)
 
-    # 4) 将路径转换为 lat/lon
-    lat2d = grid.lat2d
-    lon2d = grid.lon2d
-    path_latlon = [(lat2d[i, j], lon2d[i, j]) for i, j in res.path_ij]
+    # 6) 将路径转换为 lat/lon
+    path_latlon = []
+    for i, j in res.path_ij:
+        path_latlon.append((grid.lat2d[i, j], grid.lon2d[i, j]))
 
-    s_latlon = (grid.lat2d[start_ij], grid.lon2d[start_ij])
-    g_latlon = (grid.lat2d[goal_ij], grid.lon2d[goal_ij])
+    s_latlon = (grid.lat2d[start_ij[0], start_ij[1]], grid.lon2d[start_ij[0], start_ij[1]])
+    g_latlon = (grid.lat2d[goal_ij[0], goal_ij[1]], grid.lon2d[goal_ij[0], goal_ij[1]])
 
-    return PlanRouteResult(path_latlon, True, None, res.expanded, start_ij, goal_ij, s_latlon, g_latlon)
+    return PlanRouteResult(
+        path_latlon=path_latlon,
+        reachable=True,
+        reason=None,
+        expanded=res.expanded,
+        start_ij=start_ij,
+        goal_ij=goal_ij,
+        snapped_start=s_latlon,
+        snapped_goal=g_latlon,
+        cost_build_params=cost_build_params,
+    )
 
 
 
