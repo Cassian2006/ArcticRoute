@@ -174,7 +174,7 @@ def _stable_json_dumps(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
 
 
-def _compute_cost_build_fingerprint(cost_build_params: dict | None, grid: Grid2D, scenario_key: str | None) -> str:
+def _compute_cost_build_fingerprint(cost_build_params: dict | None, grid_or_grid_meta: Grid2D | dict, scenario_key: str | None) -> str:
     """基于 cost_build_params + grid_meta + scenario_key 生成稳定 sha256 指纹。
 
     约束：必须返回非空字符串（即使输入缺失也要给出稳定结果）。
@@ -185,16 +185,19 @@ def _compute_cost_build_fingerprint(cost_build_params: dict | None, grid: Grid2D
     cbp.pop("cost_build_fingerprint", None)
 
     # grid_meta：只取稳定且必要的信息（形状 + grid_signature + 可选 name）
-    try:
-        grid_sig = compute_grid_signature(grid)
-    except Exception:
-        grid_sig = None
-
-    grid_meta = {
-        "shape": list(grid.shape()),
-        "grid_signature": grid_sig,
-        "name": cbp.get("grid_name"),
-    }
+    if isinstance(grid_or_grid_meta, dict):
+        grid_meta = grid_or_grid_meta
+    else:
+        grid = grid_or_grid_meta
+        try:
+            grid_sig = compute_grid_signature(grid)
+        except Exception:
+            grid_sig = None
+        grid_meta = {
+            "shape": list(grid.shape()),
+            "grid_signature": grid_sig,
+            "name": cbp.get("grid_name"),
+        }
 
     payload = {
         "scenario_key": scenario_key or cbp.get("scenario") or "",
@@ -378,6 +381,23 @@ def plan_route_latlon_with_info(
     except Exception:
         grid_sig = None
 
+    grid_meta = {
+        "shape": list(grid.shape()),
+        "grid_signature": grid_sig,
+        "name": (cost_build_params or {}).get("grid_name"),
+    }
+
+    # 由上层调用方传入（否则无法严格复现 cost_field）
+    scenario_key = (cost_build_params or {}).get("scenario")
+    kind = (cost_build_params or {}).get("kind") or (cost_build_params or {}).get("cost_kind")
+
+    cost_build_spec = {
+        "kind": kind or "unknown",
+        "scenario_key": scenario_key,
+        "cost_build_params": (cost_build_params or {}),
+        "grid_meta": grid_meta,
+    }
+
     case_data = {
         "timestamp": ts,
         # === 严格复现所需字段（最小闭环） ===
@@ -387,14 +407,10 @@ def plan_route_latlon_with_info(
             "max_expansions": max_expansions,
             "tie_break": None,
         },
-        # 由上层调用方传入（否则无法严格复现 cost_field）
-        "scenario": (cost_build_params or {}).get("scenario"),
-        "cost_build_fingerprint": _compute_cost_build_fingerprint(cost_build_params, grid, (cost_build_params or {}).get("scenario")),
-        "grid_meta": {
-            "shape": list(grid.shape()),
-            "grid_signature": grid_sig,
-            "name": (cost_build_params or {}).get("grid_name"),
-        },
+        "scenario": scenario_key,
+        "cost_build_spec": cost_build_spec,
+        "cost_build_fingerprint": _compute_cost_build_fingerprint((cost_build_params or {}), grid, scenario_key),
+        "grid_meta": grid_meta,
         "snapped_start_ij": list(start_ij) if start_ij is not None else None,
         "snapped_goal_ij": list(goal_ij) if goal_ij is not None else None,
 

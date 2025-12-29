@@ -15,6 +15,14 @@
 
 from __future__ import annotations
 
+# --- sys.path bootstrap (so this script works from any CWD) ---
+import sys
+from pathlib import Path
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+# --- end bootstrap ---
+
 import argparse
 import json
 import time
@@ -58,14 +66,96 @@ def _window(seq: list[list[int]], idx: int, radius: int = 20) -> dict:
 
 
 def _rebuild_cost_field(case: dict) -> tuple[Any, dict]:
-    fp = case.get("cost_build_fingerprint")
-    if not fp:
-        raise ValueError("case.cost_build_fingerprint missing -> cannot strict replay")
+    """根据 cost_build_spec 重建 cost_field，并严格校验 fingerprint 一致性。"""
+    fp_hash = case.get("cost_build_fingerprint")
+    if not isinstance(fp_hash, str) or not fp_hash:
+        raise RuntimeError("strict replay requires non-empty cost_build_fingerprint string in case")
 
-    # 支持两类：demo / real_env
-    kind = fp.get("kind")
-    if kind not in ("demo", "real_env"):
-        raise ValueError(f"unsupported cost_build_fingerprint.kind={kind}")
+    spec = case.get("cost_build_spec")
+    if not isinstance(spec, dict):
+        raise RuntimeError("strict replay requires cost_build_spec dict in run_case (old case incompatible)")
+
+    # 重新计算 fingerprint，必须一致
+    from arcticroute.core.astar import _compute_cost_build_fingerprint
+
+    cost_build_params = spec.get("cost_build_params") or {}
+    grid_meta = spec.get("grid_meta") or {}
+    scenario_key = spec.get("scenario_key")
+
+    recomputed_fp = _compute_cost_build_fingerprint(cost_build_params, grid_meta, scenario_key)
+    if recomputed_fp != fp_hash:
+        raise RuntimeError(f"fingerprint mismatch: case={fp_hash} recomputed={recomputed_fp}")
+
+    kind = spec.get("kind", "demo")
+
+    # ---------------- build grid ----------------
+    grid_shape = tuple(spec.get("grid_meta", {}).get("shape", (40, 80)))
+    ny, nx = int(grid_shape[0]), int(grid_shape[1])
+    grid_kind = spec.get("grid_meta", {}).get("kind", "demo")
+
+    if grid_kind == "real_nc":
+        # 需要 scenario_key 带 ym
+        ym = (scenario_key or {}) if isinstance(scenario_key, int) else None
+        if ym is None:
+            raise RuntimeError("real_nc grid requires scenario_key=ym (int yyyymm)")
+        grid = load_real_grid_from_nc(ym)
+        if grid is None:
+            raise RuntimeError(f"failed to load real grid for ym={ym}")
+        land_mask = load_real_landmask_from_nc(grid)
+        if land_mask is None:
+            _, land_mask = make_demo_grid(ny=grid.shape()[0], nx=grid.shape()[1])
+    else:
+        grid, land_mask = make_demo_grid(ny=ny, nx=nx)
+
+    # ---------------- build cost ----------------
+    if kind in ("demo", "unknown"):
+        params = cost_build_params
+        cost_field = build_demo_cost(
+            grid,
+            land_mask,
+            ice_penalty=float(params.get("ice_penalty", 4.0)),
+            ice_lat_threshold=float(params.get("ice_lat_threshold", 75.0)),
+            w_ais=float(params.get("w_ais", 0.0)),
+            ais_density_path=params.get("ais_density_path"),
+            w_ais_corridor=float(params.get("w_ais_corridor", 0.0)),
+            w_ais_congestion=float(params.get("w_ais_congestion", 0.0)),
+        )
+        meta = {"grid_kind": grid_kind, "kind": kind}
+        return cost_field, meta
+
+    if kind == "real_env":
+        ym = cost_build_params.get("ym") or scenario_key
+        if ym is None:
+            raise RuntimeError("real_env requires ym in cost_build_params or scenario_key")
+        env = load_real_env_for_grid(ym=ym)
+        params = cost_build_params
+        cost_field = build_cost_from_real_env(
+            grid,
+            land_mask,
+            env,
+            ice_penalty=float(params.get("ice_penalty", 4.0)),
+            wave_penalty=float(params.get("wave_penalty", 0.0)),
+            vessel_profile=None,
+            ice_class_soft_weight=float(params.get("ice_class_soft_weight", 3.0)),
+            ym=ym,
+            w_edl=float(params.get("w_edl", 0.0)),
+            use_edl=bool(params.get("use_edl", False)),
+            use_edl_uncertainty=bool(params.get("use_edl_uncertainty", False)),
+            edl_uncertainty_weight=float(params.get("edl_uncertainty_weight", 0.0)),
+            ais_density=None,
+            ais_weight=float(params.get("ais_weight", 0.0)),
+            ais_density_path=params.get("ais_density_path"),
+            w_ais_corridor=float(params.get("w_ais_corridor", 0.0)),
+            w_ais_congestion=float(params.get("w_ais_congestion", 0.0)),
+            w_ais=params.get("w_ais"),
+            sic_exp=params.get("sic_exp"),
+            wave_exp=params.get("wave_exp"),
+            scenario_name=params.get("scenario_name"),
+        )
+        meta = {"grid_kind": grid_kind, "kind": kind, "ym": ym}
+        return cost_field, meta
+
+    raise RuntimeError(f"unsupported cost_build_spec.kind={kind}")
 
     # grid
     grid_kind = fp.get("grid", {}).get("kind", "demo")
